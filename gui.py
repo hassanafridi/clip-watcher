@@ -641,18 +641,22 @@ class Board:
         return profile_settings(profile).get(flag) or next(
             (a.partition("=")[2] for a in self.shared if a.startswith(flag + "=")), default)
 
-    def clips(self):
+    def clips(self, offset=0, limit=30):
         """Clips on disk with what reviewing needs: the suggested title and description, and their state."""
+        offset = max(0, int(offset))
+        limit = max(1, min(100, int(limit)))
         out = []
         with self.lock:
             reviewed = dict(self.reviewed)
-        def newest(folder, n):
-            return sorted(folder.glob("*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True)[:n] if folder.is_dir() else []
+        def newest(folder):
+            if not folder.is_dir():
+                return []
+            files = [f for f in folder.glob("*.mp4") if CLIP_NAME.fullmatch(f.name)]
+            return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
 
-        # the newest 60 waiting and the newest 20 uploaded; older ones stay on disk untouched
-        for clip in newest(CLIPS, 60) + newest(CLIPS / "uploaded", 20):
-            if not CLIP_NAME.fullmatch(clip.name):
-                continue
+        all_clips = newest(CLIPS) + newest(CLIPS / "uploaded")
+        total = len(all_clips)
+        for clip in all_clips[offset:offset + limit]:
             channel, source = clip_source(clip.name)
             profile = clip_profile(clip)
             try:
@@ -672,7 +676,8 @@ class Board:
                         "profile": profile, "privacy": self.setting("--privacy", "private", profile),
                         "mb": round(clip.stat().st_size / 1e6, 1), "title": title, "description": description,
                         **reviewed.get(clip.name, {"state": "uploaded" if clip.parent.name == "uploaded" else "waiting"})})
-        return {"clips": out, "privacy": self.setting("--privacy", "private")}
+        return {"clips": out, "total": total, "offset": offset, "limit": limit,
+                "privacy": self.setting("--privacy", "private")}
 
     def keep_reviewed(self):
         fresh = CLIPS / "clips.json.tmp"
@@ -1391,7 +1396,16 @@ def make_server(port=0, lan_key=None):
                     return self.reply(404, {"error": "That file is not there"})
                 self.reply(200, target.read_bytes(), "image/png" if name.endswith(".png") else "video/mp4")
             elif path == "/api/clips":
-                self.reply(200, board.clips())
+                qs = parse_qs(query)
+                try:
+                    offset = int(qs.get("offset", ["0"])[0])
+                except ValueError:
+                    offset = 0
+                try:
+                    limit = int(qs.get("limit", ["30"])[0])
+                except ValueError:
+                    limit = 30
+                self.reply(200, board.clips(offset=offset, limit=limit))
             elif path in ("/api/clip", "/api/thumb"):
                 clip = clip_path(parse_qs(query).get("name", [""])[0])
                 picture = clip.with_suffix(".jpg") if clip and path == "/api/thumb" else clip

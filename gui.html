@@ -145,6 +145,9 @@ main { max-width: 1440px; margin: 0 auto; padding: 32px; display: grid; gap: 40p
   align-items: center; justify-content: center; overflow: hidden; }
 .clip .look video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .clip .look button { height: 32px; padding: 0 12px; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.pager button { height: 32px; padding: 0 12px; }
+.pager .info { color: var(--text-2); font-variant-numeric: tabular-nums; }
 #editor { width: min(1280px, 96vw); max-width: none; height: min(960px, 94vh); max-height: none; padding: 0;
   border: 1px solid var(--line-strong); border-radius: 12px; background: var(--card); color: var(--text); }
 #editor::backdrop { background: rgba(0, 0, 0, 0.7); }
@@ -423,6 +426,7 @@ aside h2 { margin-bottom: 16px; }
       hate or other content YouTube removes. By uploading you confirm the clip follows YouTube's Terms of Service
       and Community Guidelines.</p>
     <div id="review"></div>
+    <div class="pager" id="review-pager" hidden></div>
     <p class="empty" id="review-empty">No clips yet. Finished clips show up here.</p>
   </section>
   <dialog id="editor" aria-label="Clip editor"></dialog>
@@ -622,18 +626,46 @@ function preview() {
 
 // ---- clips to review: nothing goes to YouTube until a person has watched it and pressed Upload ----
 
+const CLIP_PAGE_SIZE = 30;
+let clipPage = 0, clipTotal = 0;
 const reviewing = new Map();  // clip name -> its element, kept so a preview or a typed title survives a refresh
 async function loadClips() {
   let data;
-  try { data = await api("/api/clips"); } catch (error) { return; }
+  try { data = await api(`/api/clips?offset=${clipPage * CLIP_PAGE_SIZE}&limit=${CLIP_PAGE_SIZE}`); } catch (error) { return; }
+  clipTotal = data.total ?? data.clips.length;
+  const maxPage = Math.max(0, Math.ceil(clipTotal / CLIP_PAGE_SIZE) - 1);
+  if (clipPage > maxPage) {
+    clipPage = maxPage;
+    try { data = await api(`/api/clips?offset=${clipPage * CLIP_PAGE_SIZE}&limit=${CLIP_PAGE_SIZE}`); } catch (error) { return; }
+    clipTotal = data.total ?? data.clips.length;
+  }
   const list = $("review"), names = new Set(data.clips.map(c => c.name));
   for (const [name, item] of reviewing) if (!names.has(name)) { item.root.remove(); reviewing.delete(name); }
-  for (const c of data.clips) {
+  for (let i = 0; i < data.clips.length; i++) {
+    const c = data.clips[i];
     const item = reviewing.get(c.name) || clipItem(c, data.privacy);
     paintClip(item, c);
-    list.append(item.root);
+    if (list.children[i] !== item.root) list.insertBefore(item.root, list.children[i] || null);
   }
-  $("review-empty").hidden = data.clips.length > 0;
+  $("review-empty").hidden = clipTotal > 0;
+  renderClipPager();
+}
+function renderClipPager() {
+  const pager = $("review-pager");
+  const pages = Math.max(1, Math.ceil(clipTotal / CLIP_PAGE_SIZE));
+  if (clipTotal <= CLIP_PAGE_SIZE) { pager.hidden = true; pager.replaceChildren(); return; }
+  const start = clipPage * CLIP_PAGE_SIZE + 1;
+  const end = Math.min(clipTotal, (clipPage + 1) * CLIP_PAGE_SIZE);
+  const go = next => {
+    clipPage = next;
+    loadClips();
+    $("review").parentElement.scrollIntoView({behavior: "auto", block: "start"});
+  };
+  const prev = el("button", {disabled: clipPage === 0, onclick: () => go(clipPage - 1)}, "Newer");
+  const next = el("button", {disabled: clipPage >= pages - 1, onclick: () => go(clipPage + 1)}, "Older");
+  const info = el("span", {className: "info"}, `Page ${clipPage + 1} of ${pages} (${start}-${end} of ${clipTotal})`);
+  pager.hidden = false;
+  pager.replaceChildren(prev, info, next);
 }
 function clipItem(c, privacy) {
   const id = "c-" + c.name.replace(/\W/g, "-");
@@ -768,6 +800,7 @@ function paintClip(item, c) {
 }
 // the clip editor: the clip large, with everything that can be done to it beside it
 async function openEditor(item, c) {
+  const savedScrollY = window.scrollY;
   const dialog = $("editor"), p = c.parts, done = c.state === "uploaded";
   const video = el("video", {controls: true, autoplay: true, playsInline: true});
   const note = el("p", {className: "hint", ariaLive: "polite"});
@@ -809,7 +842,7 @@ async function openEditor(item, c) {
     note.textContent = "Remaking the clip with the new teaser";
     for (let i = 0; i < 120; i++) {
       await new Promise(r => setTimeout(r, 1000));
-      const fresh = (await api("/api/clips")).clips.find(x => x.name === c.name);
+      const fresh = (await api(`/api/clips?offset=${clipPage * CLIP_PAGE_SIZE}&limit=${CLIP_PAGE_SIZE}`)).clips.find(x => x.name === c.name);
       if (fresh && fresh.state !== "editing") { Object.assign(c, fresh); break; }
     }
     Object.assign(p, c.parts);
@@ -857,7 +890,14 @@ async function openEditor(item, c) {
     el("label", {htmlFor: "ed-tags"}, "Hashtags"), tags,
     el("label", {htmlFor: "ed-privacy"}, "Who can see it"),
     el("div", {className: "row"}, privacy, send, drop), note)));
-  dialog.onclose = () => { video.pause(); if (video.src) URL.revokeObjectURL(video.src); loadClips(); };
+  dialog.onclose = async () => {
+    video.pause();
+    if (video.src) URL.revokeObjectURL(video.src);
+    window.scrollTo(0, savedScrollY);
+    await loadClips();
+    window.scrollTo(0, savedScrollY);
+    requestAnimationFrame(() => window.scrollTo(0, savedScrollY));
+  };
   dialog.showModal();
   if (c.thumb) showPicture();
   try { await load(p ? offset + p.spike - 1 : 0); } catch (error) { note.textContent = error.message; }

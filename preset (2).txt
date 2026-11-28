@@ -1,0 +1,3 @@
+--rotate-mins=360
+--ratio=16:9
+--height=1080
