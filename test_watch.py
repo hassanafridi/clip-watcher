@@ -1,13 +1,16 @@
+import contextlib
 import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import deque
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import gui
 import live
+import upload
 import watcher
 from upload import describe, transcript
 from watcher import Recorder, is_spike, layout, lock_file, parse_channel, parse_target, ratio, steady_face
@@ -64,6 +68,21 @@ face = steady_face([(100, 100, 50, 50)] * 20 + [(900, 500, 40, 40)] * 3, 30)
 assert face == (100, 100, 50, 50), face
 
 assert ratio("9:16") == 9 / 16 and ratio("1:1") == 1
+assert abs(ratio("21:9") - 21 / 9) < 1e-9 and abs(ratio("1.91:1") - 1.91) < 1e-9
+for bad in ("1:9", "9:1", "0.5:0", "-3:4"):
+    try:
+        ratio(bad)
+        raise AssertionError(bad)
+    except Exception as e:
+        assert type(e).__name__ == "ArgumentTypeError", (bad, e)
+# size is the longer side, whatever the shape
+for text, want in (("9:16", (1080, 1920)), ("1:1", (1920, 1920)), ("16:9", (1920, 1080)), ("21:9", (1920, 822)),
+                   ("4:5", (1536, 1920))):
+    shaped = watcher.shape(SimpleNamespace(height=1920, ratio=ratio(text), cam="top", face_share=1 / 3))
+    assert (shaped.width, shaped.height) == want, (text, shaped.width, shaped.height)
+reshaped = watcher.shape(SimpleNamespace(height=1920, ratio=ratio("16:9"), cam="over", face_share=1 / 3))
+reshaped.ratio = ratio("9:16")
+assert (watcher.shape(reshaped).width, reshaped.height, reshaped.face_h) == (1080, 1920, 0), "reshaping keeps the size"
 for bad in ("9x16", "0:16", "16"):
     try:
         ratio(bad)
@@ -96,6 +115,150 @@ o = SimpleNamespace(width=1080, height=1920, face_h=640, face_zoom=4, big_face=B
 assert "[game][cam]vstack" in layout(1920, 1080, (96, 108, 96, 96), o)
 o.cam = "top"
 assert "[cam][game]vstack" in layout(1920, 1080, (96, 108, 96, 96), o)
+
+# a cam area set by hand: always its own panel when the shape allows one, holding the whole area
+for bx, by, bw, bh in ((1500, 50, 360, 220), (0, 0, 200, 600), (1700, 900, 220, 180)):
+    graph = layout(1920, 1080, None, o, box=(bx, by, bw, bh))
+    cw, ch, cx, cy = map(int, re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", graph)[0])
+    assert "vstack" in graph and cx <= bx + 1 and cy <= by + 1 and cx + cw >= min(bx + bw, 1920) - 2, graph
+    assert cy + ch >= min(by + bh, 1080) - 2 and cx + cw <= 1920 and cy + ch <= 1080, graph
+    assert abs(cw / ch - 1080 / 640) < 0.02, "the cam crop has the panel's shape"
+wide = SimpleNamespace(width=1920, height=1080, face_h=360, face_zoom=4, big_face=BIG_FACE, cam="top")
+assert "vstack" not in layout(1920, 1080, None, wide, box=(1500, 50, 360, 220)), "a wide clip has no panel"
+assert "zoompan=" in layout(1920, 1080, None, o, "[base]", lambda w, h: f",zoompan=s={w}x{h}", (1500, 50, 360, 220))
+assert ",zoompan=s=1080x1280[game]" in layout(1920, 1080, None, o, "[base]", lambda w, h: f",zoompan=s={w}x{h}",
+                                              (1500, 50, 360, 220)), "only the game moves; the cam stays still"
+for good, want in (("0.7,0.05,0.25,0.3", (0.7, 0.05, 0.25, 0.3)), ("auto", None), ("", None)):
+    assert watcher.box(good) == want
+for bad in ("1,2,3", "0.9,0,0.2,0.2", "-0.1,0,0.2,0.2", "a,b,c,d", "0,0,0,0.5"):
+    try:
+        watcher.box(bad)
+        raise AssertionError(bad)
+    except Exception as e:
+        assert type(e).__name__ == "ArgumentTypeError", (bad, e)
+assert watcher.opening("one two three four five six seven eight") == "one two three four five six"
+# the game area set by hand: the game panel, or the whole clip when there is no panel, is cut around it
+graph = layout(1920, 1080, None, o, box=(1500, 50, 360, 220), game=(0, 0, 600, 1080))
+assert re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", graph)[1][2] == "0", graph
+graph = layout(1920, 1080, None, wide, game=(1200, 500, 640, 360))
+cw, ch, cx, cy = map(int, re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", graph)[0])
+assert (cw, ch) == (640, 360) and (cx, cy) == (1200, 500), graph
+# the cam panel takes the cam box's shape unless its height is set by hand, and stays between 12% and 60%
+edits = SimpleNamespace(width=1080, height=1920, face_h=640, face_zoom=4, big_face=BIG_FACE, cam="top", ratio=9 / 16,
+                        cam_box=(0.7, 0.05, 0.25, 0.25), game_box=None, cam_share=None, zoom=0, caption_size=6, hook_secs=3,
+                        teaser=0)
+assert "scale=1080:606[cam]" in watcher.edit(1920, 1080, None, edits, 0, 30, 20, "60/1", True), "a 16:9 cam gets a 16:9 panel"
+edits.cam_share = 0.25
+assert "scale=1080:480[cam]" in watcher.edit(1920, 1080, None, edits, 0, 30, 20, "60/1", True)
+edits.cam_share, edits.cam_box = None, (0.7, 0.05, 0.05, 0.6)
+assert "scale=1080:1152[cam]" in watcher.edit(1920, 1080, None, edits, 0, 30, 20, "60/1", True), "at most 60%"
+for good, want in (("0.25", 0.25), ("auto", None)):
+    assert watcher.share(good) == want
+for bad in ("0.05", "0.9", "half"):
+    try:
+        watcher.share(bad)
+        raise AssertionError(bad)
+    except Exception as e:
+        assert type(e).__name__ == "ArgumentTypeError", (bad, e)
+assert watcher.quote(r"C:\Users\a b\x.srt") == "'C\\:/Users/a b/x.srt'"
+
+# --- the cam over the game: the game fills the clip, the cam sits in a corner ---
+def over_options(corner="tr", size=0.34, ratio=9 / 16, cam="over"):
+    return watcher.shape(SimpleNamespace(height=1920, ratio=ratio, cam=cam, face_share=1 / 3, face_zoom=4, big_face=BIG_FACE,
+                                         cam_box=None, game_box=None, cam_share=None, cam_corner=corner, cam_size=size,
+                                         zoom=0, caption_size=6, hook_secs=3, teaser=0))
+
+
+for corner in ("tl", "tr", "bl", "br"):
+    o = over_options(corner)
+    assert o.face_h == 0 and (o.width, o.height) == (1080, 1920)
+    over = watcher.cam_over(1920, 1080, None, o, (100, 700, 600, 340))
+    (ow, oh), (x, y) = over["size"], over["at"]
+    assert ow == 366 and 0 < x and x + ow < 1080 and 0 < y and y + oh < 1920, (corner, over)
+    assert (x < 540) == (corner[1] == "l") and (y < 960) == (corner[0] == "t"), (corner, over)
+    kw, kh, kx, ky = over["crop"]
+    assert (kw, kh) == (600, 340) and kx + kw <= 1920 and ky + kh <= 1080
+    graph = watcher.layout(1920, 1080, None, o, box=(100, 700, 600, 340))
+    assert graph.count("overlay=") == 1 and f"overlay={x}:{y}" in graph and "scale=1080:1920" in graph, graph
+assert watcher.cam_over(1920, 1080, None, over_options(), None) is None, "no cam box and no face: nothing to put over"
+assert watcher.cam_over(1920, 1080, (900, 100, 60, 60), over_options(), None)["size"][0] == 366, "a small face gets a cam"
+assert watcher.cam_over(1920, 1080, (500, 100, 400, 400), over_options(), None) is None, "a big face fills the clip instead"
+assert watcher.cam_over(1920, 1080, None, over_options(cam="top"), (100, 700, 600, 340)) is None
+tall = watcher.cam_over(1920, 1080, None, over_options(), (100, 100, 200, 900))
+assert tall["size"][1] <= 0.4 * 1920 + 2, "a tall cam is made narrower, not taller than 40% of the clip"
+wide_clip = over_options("br", ratio=16 / 9)
+assert (wide_clip.width, wide_clip.height) == (1920, 1080)
+assert "overlay=" in watcher.layout(1920, 1080, None, wide_clip, box=(100, 700, 600, 340)), "also on a wide clip"
+
+# --- podcasts: one panel per person, or the whole picture over its own blur ---
+two = watcher.steady_faces([(300, 400, 200, 200)] * 20 + [(1300, 420, 190, 190)] * 20, 30, 3)
+assert two == [(300, 400, 200, 200), (1300, 420, 190, 190)] or two == [(1300, 420, 190, 190), (300, 400, 200, 200)], two
+assert len(watcher.steady_faces([(300, 400, 200, 200)] * 20 + [(1300, 420, 190, 190)] * 3, 30, 3)) == 1, "a passer-by is not a guest"
+assert watcher.steady_faces([(300, 400, 200, 200)] * 20, 30, 3) == [(300, 400, 200, 200)]
+people = over_options(cam="faces")
+assert people.face_h == 0 and over_options(cam="fit").face_h == 0
+people.faces = [(300, 400, 200, 200), (900, 420, 200, 200), (1500, 410, 200, 200)]
+graph = watcher.layout(1920, 1080, None, people)
+assert "split=3" in graph and "vstack=inputs=3" in graph and graph.endswith("[v]"), graph
+assert watcher.layout(1920, 1080, None, over_options(cam="faces")).count("boxblur") == 1, "no faces found: the fitted picture"
+people.faces = [(300, 400, 200, 200)]
+assert "boxblur" in watcher.layout(1920, 1080, None, people), "one face alone is not a split"
+assert watcher.layout(1920, 1080, None, over_options(cam="fit", ratio=1)).startswith("[0:v]split[a][b]")
+if shutil.which("ffmpeg"):
+    sample = Path(tempfile.mkdtemp()) / "talk.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=2", "-pix_fmt", "yuv420p", sample], check=True)
+    for mode, faces in (("faces", [(300, 400, 200, 200), (1300, 420, 190, 190)]), ("fit", None), ("faces", None)):
+        o = over_options(cam=mode)
+        o.faces = faces
+        made = sample.with_name(f"{mode}{len(faces or [])}.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", sample, "-filter_complex", watcher.layout(1920, 1080, None, o, "[0:v]"),
+                        "-map", "[v]", made], check=True)
+        size = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", made],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        assert size == "1080,1920", (mode, size)
+# the title line goes under a cam at the top, and the logo moves to the other top corner
+boxed = lambda corner: (lambda o: (setattr(o, 'cam_box', (0.05, 0.6, 0.3, 0.3)), o)[1])(over_options(corner))
+top_left = watcher.edit(1920, 1080, None, boxed('tl'), 0, 30, 20, '60/1', True, extras=[(1, 'logo', False, 0)])
+assert 'overlay=W-w-' in top_left, 'cam in the top left: the logo stays top right'
+top_right = watcher.edit(1920, 1080, None, boxed('tr'), 0, 30, 20, '60/1', True, extras=[(1, 'logo', False, 0)])
+assert 'overlay=43:' in top_right and 'overlay=W-w-' not in top_right, 'cam in the top right: the logo goes top left'
+_, _, _, ptop, pbottom, _ = watcher.panels(1920, 1080, None, over_options("tl"))
+assert ptop == 0, "no box and no face: nothing over, nothing to make room for"
+o = over_options("bl")
+o.cam_box = (0.05, 0.6, 0.3, 0.3)
+_, _, _, ptop, pbottom, over = watcher.panels(1920, 1080, None, o)
+assert ptop == 0 and pbottom == 1920 - over["at"][1] > over["size"][1], "the chat box is kept above a cam in the bottom"
+for text, want in (("0.2", 0.2), ("0.6", 0.6)):
+    assert watcher.cam_size(text) == want
+for bad in ("0.1", "0.7", "wide"):
+    try:
+        watcher.cam_size(bad)
+        raise AssertionError(bad)
+    except Exception as e:
+        assert type(e).__name__ == "ArgumentTypeError", (bad, e)
+
+# --- channel profiles in the watcher: they give defaults, what is typed wins ---
+with tempfile.TemporaryDirectory() as folder:
+    real_here, watcher.HERE = watcher.HERE, Path(folder)
+    try:
+        (Path(folder) / "profiles" / "pod").mkdir(parents=True)
+        (Path(folder) / "profiles" / "pod" / "profile.json").write_text(json.dumps({"name": "Pod", "settings": {
+            "--tag": "@pod", "--zoom": "0.3", "--hashtags": "#pod #{game}", "--teaser": ""}}), encoding="utf-8")
+        parser = watcher.build_parser()
+        defaults = watcher.profile_defaults(parser, "pod")
+        assert defaults == {"tag": "@pod", "zoom": 0.3, "hashtags": "#pod #{game}"}, defaults
+        parser.set_defaults(**defaults)
+        got = parser.parse_args(["x", "--zoom", "0.5"])
+        assert (got.tag, got.zoom, got.hashtags, got.teaser) == ("@pod", 0.5, "#pod #{game}", 2.5), "typed beats the profile"
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                watcher.profile_defaults(watcher.build_parser(), "ghost")
+            raise AssertionError("a missing profile must stop the start")
+        except SystemExit:
+            pass
+    finally:
+        watcher.HERE = real_here
+assert watcher.option_error(["--zoom=0.1", "--tag=@me"]) is None and "zoom" in watcher.option_error(["--zoom=abc"])
 
 # --- upload text ---
 assert transcript(Path("missing.srt")) == ""
@@ -427,6 +590,14 @@ run_watch(counts(10, 10, 10, 10, 40), 15, kick=True)
 assert clips == [(watcher.KICK_LAG, 50)], "a Kick clip is told how late its chat was counted"
 
 
+# hashtags: filled in, cleaned, each once, #Shorts last, never a pile
+assert upload.hashtags(upload.HASHTAGS, "twitch.tv/ishowspeed") == "#ishowspeed #twitch #clips #Shorts"
+assert upload.hashtags(upload.HASHTAGS, "twitch.tv/ishowspeed", "Grand Theft Auto VI") == "#ishowspeed #GTA6 #twitch #clips #Shorts"
+assert upload.game_tag("Elden Ring: Nightreign") == "EldenRingNightreign" and upload.game_tag("") == ""
+assert upload.hashtags("#chatwentoff #{channel} #GTA6 #gta-6", "kick.com/xqc") == "#chatwentoff #xqc #GTA6 #Shorts"
+assert upload.hashtags(" ".join(f"#t{i}" for i in range(40)), "twitch.tv/x").count("#") == 15
+
+
 # --- the clip: which moment it asks for, how it is cut and encoded, and that it always lets go ---
 class Holder:
     tag = "chan"
@@ -442,7 +613,7 @@ class Holder:
         self.released.append((seg, cut_done))
 
 
-def run_clip(answer, lag=0, fail=None, probe="1.5\n1.5,34.5\n"):
+def run_clip(answer, lag=0, fail=None, probe="1.5\n1.5,34.5\n", speech=None, **own):
     ran.clear()
     said.clear()
 
@@ -451,8 +622,15 @@ def run_clip(answer, lag=0, fail=None, probe="1.5\n1.5,34.5\n"):
         ran.append(command)
         if fail and fail in command:
             raise RuntimeError("ffmpeg failed: boom")
+        if command[1:4] == ["-m", "streamlink", "--json"]:
+            return 'warning first\n{"metadata": {"category": "Grand Theft Auto VI", "author": "x"}}\n'
+        if command[0] == "ffprobe" and "stream=codec_type,r_frame_rate:format=duration" in command:
+            return "video,60/1\naudio,0/0\n34.5\n"
         if command[0] == "ffprobe":
             return "[h264 @ 000001] no frame!\n" + probe  # first picture at, then: the cut begins at, its length
+        if command[1:3] == ["-m", "whisper"] and speech is not None:
+            Path(folder, "chan_20260101_000000.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:02,000\nwhat a play\n" if speech else "", encoding="utf-8")
         if command[:2] == [sys.executable, "-c"]:
             return "noise\n[1920, 1080, null]\n"
         if "libx264" in command:
@@ -464,7 +642,10 @@ def run_clip(answer, lag=0, fail=None, probe="1.5\n1.5,34.5\n"):
     watcher.time, watcher.run, watcher.take_slot = clock, fake_run, lambda jobs: SimpleNamespace(close=lambda: None)
     watcher.backlog = 1
     args = SimpleNamespace(before=20, after=10, jobs=1, crf=23, model="tiny", language=None, upload=False,
-                           width=1080, height=1920, face_h=640, face_zoom=4, big_face=BIG_FACE, cam="top")
+                           ratio=9 / 16, height=1920, face_share=1 / 3, face_zoom=4, big_face=BIG_FACE, cam="top",
+                           cam_box=None, game_box=None, cam_share=None, captions="off", caption_size=6, hook="", hook_secs=3, zoom=0, tag=None,
+                           logo=None, intro=None, outro=None, teaser=0, chat_box="left", chat_lines=7, credit="", profile="")
+    vars(args).update(own)
     try:
         out = watcher.CLIPS / "chan_20260101_000000.mp4"
         watcher.make_clip(holder, out, "twitch.tv/chan", args, lag, clock.now)
@@ -483,14 +664,16 @@ with tempfile.TemporaryDirectory() as folder:
     assert holder.asked == [(1_000_000 - 24, 1_000_000 + 10)], "20 s before the spike plus the lead-in, to 10 s after"
     cut, encode = ran[0], next(c for c in ran if "libx264" in c)
     assert cut[cut.index("-sseof"):][:8] == ["-sseof", "-36", "-i", str(segment.path), "-t", "34", "-c", "copy"], cut
-    assert encode[encode.index("-i"):][:4] == ["-i", str(Path(folder) / "chan_20260101_000000.cut.ts"), "-ss", "4.5"], encode
+    assert encode[encode.index("-i"):][:2] == ["-i", str(Path(folder) / "chan_20260101_000000.cut.ts")], encode
+    assert "[0:v]trim=start=4.500," in encode[encode.index("-filter_complex") + 1], "the lead-in is cut after decoding"
     assert ["-c:v", "libx264"] == encode[encode.index("-c:v"):][:2] and "aac" in encode, "H.264 and AAC, said outright"
     assert holder.released == [(segment, True)] and watcher.backlog == 0 and out.read_bytes() == b"clip"
     assert said[-1].startswith("saved ") and not list(Path(folder).glob("*.cut.ts")) + list(Path(folder).glob("*.part.mp4"))
 
     holder, waited, out = run_clip((segment, 46, 34, 1_000_000 - 44), lag=20)
     assert waited == 0 and holder.asked == [(1_000_000 - 44, 1_000_000 - 10)], "a Kick clip sits 20 s further back"
-    dropped = lambda: next(c[c.index("-ss") + 1] for c in ran if "libx264" in c)  # of a 34.5 s cut
+    dropped = lambda: format(float(re.search(r"trim=start=([\d.]+)", next(c for c in ran if "libx264" in c)[
+        next(c for c in ran if "libx264" in c).index("-filter_complex") + 1])[1]), "g")  # of a 34.5 s cut
     assert dropped() == "4.5"
 
     # the recording is 1.5 s behind: the clip waits for it, here one second, and is whole
@@ -514,6 +697,43 @@ with tempfile.TemporaryDirectory() as folder:
     assert ran == [] and "no video was recorded" in said[-1] and holder.released[-1] == (segment, True)
     assert watcher.backlog == 0 and holder.released.count((segment, True)) == 1
 
+    # the channel's own edits: burned-in words, a title line from them, the tag, motion, intro and outro
+    extra = Path(folder) / "intro.mp4"
+    extra.write_bytes(b"x")
+    run_clip((segment, 36, 34, 1_000_000 - 24), speech=True, captions="burn", hook="{text}!", zoom=0.12,
+             tag="@me", intro=str(extra), outro=str(extra))
+    whisper = next(c for c in ran if c[1:3] == ["-m", "whisper"])
+    assert whisper[3].endswith(".wav") and "--max_words_per_line" in whisper, "words are read before the encode"
+    encode = next(c for c in ran if "libx264" in c)
+    graph = encode[encode.index("-filter_complex") + 1]
+    assert encode.count("-i") == 3 and "subtitles=" in graph and "zoompan=" in graph and "concat=n=3" in graph, graph
+    assert "it-19.850" in graph, "the punch-in lands on the spike, 20 s into the clip"
+    assert "[1:v]" in graph and "[2:v]" in graph and "[3:v]" not in graph, "intro is input 1, outro input 2"
+    assert (Path(folder) / "clips" / "chan_20260101_000000.srt").exists() and said[-1].endswith(".srt")
+    assert json.loads((Path(folder) / "clips" / "chan_20260101_000000.json").read_text())["game"] == "Grand Theft Auto VI"
+    assert not list(Path(folder).glob("chan_20260101_000000.*")), "no working files are left"
+    # the real chat of the moment goes into a box, and a teaser of the spike plays before the intro
+    watcher.CHAT_LOG["twitch.tv/chan"] = deque([(1_000_000 - 40, "early", "too early"), (1_000_000 - 5, "fan", "LETS GO"),
+                                               (1_000_000 + 1, "other", "no way {x}")])
+    run_clip((segment, 36, 34, 1_000_000 - 24), teaser=2.5, intro=str(extra), credit="{source}")
+    encode = next(c for c in ran if "libx264" in c)
+    graph = encode[encode.index("-filter_complex") + 1]
+    assert "ass=" in graph, "the chat box is burned in"
+    assert "chan_20260101_000000.credit.txt" in graph and "x=w-tw-" in graph, "the streamer is named on screen"
+    assert graph.endswith("[vteaser][ateaser][vintro][aintro][vmain][amain]concat=n=3:v=1:a=1[v][a]"), graph[-120:]
+    assert "trim=start=19.500:end=22.000" in graph, "the teaser starts just before the spike, 20 s into the clip"
+    del watcher.CHAT_LOG["twitch.tv/chan"]
+    run_clip((segment, 36, 34, 1_000_000 - 24), speech=False, captions="burn", hook="{text}")
+    graph = next(c for c in ran if "libx264" in c)
+    graph = graph[graph.index("-filter_complex") + 1]
+    assert "subtitles=" not in graph and "drawtext" not in graph and "concat" not in graph, "nothing said, no title"
+    watcher.TUNE.update(ratio=1.0, cam_box=(0.7, 0.05, 0.25, 0.3))
+    run_clip((segment, 36, 34, 1_000_000 - 24))
+    watcher.TUNE.clear()
+    graph = next(c for c in ran if "libx264" in c)
+    graph = graph[graph.index("-filter_complex") + 1]
+    assert "scale=1920:1152[cam]" in graph, "a shape and cam area changed while running apply to the next clip"
+
     holder, waited, out = run_clip(None)
     assert holder.released == [(None, True)] and watcher.backlog == 0 and "no video was recorded" in said[-1]
     assert ran == [], "nothing is cut when no recording holds the moment"
@@ -521,14 +741,40 @@ with tempfile.TemporaryDirectory() as folder:
     holder, waited, out = run_clip((segment, 36, 34, 1_000_000 - 24), fail="copy")
     assert holder.released == [(segment, True)] and watcher.backlog == 0 and "failed" in said[-1]
 
+# the chat box: lines in the order they came, the newest at the bottom, the box never longer than asked
+box_o = SimpleNamespace(width=1080, height=1920, chat_box="left", chat_lines=2)
+ass = watcher.chat_box([(103.0, "b", "second"), (100.0, "a", r"first {x} \ y"), (103.02, "c", "third"),
+                        (110.0, "d", "a" * 80)], 100.0, 30, box_o)
+events = [line for line in ass.splitlines() if line.startswith("Dialogue")]
+assert len(events) == 3, events  # b and c landed together and show up together
+assert events[0].startswith("Dialogue: 0,0:00:00.00,0:00:03.00,") and "first (x) / y" in events[0]
+assert "second" in events[1] and "third" in events[1] and "first" not in events[1], "two lines at most"
+assert events[2].endswith("...") and events[2].split(",")[2] == "0:00:30.00", "a long line is cut; the last stays to the end"
+assert r"\an1\pos(43,1229)" in events[0] and "PlayResY: 1920" in ass
+box_o.chat_box = "right"
+assert r"\an3\pos(1037," in watcher.chat_box([(100.0, "a", "x")], 100.0, 30, box_o)
+box_o.chat_box = "off"
+assert watcher.chat_box([(100.0, "a", "x")], 100.0, 30, box_o) is None
+assert watcher.chat_box([], 100.0, 30, SimpleNamespace(chat_box="left")) is None
+# slurs are masked, words that only look alike are not, and chat bots are left out
+masks = [w for w in ("Niggas", "nigga!", "spic", "spicy", "raccoon", "coon", "retarded", "fine") if watcher.masked(w)]
+assert masks == ["Niggas", "nigga!", "spic", "coon", "retarded"], masks
+box_o.chat_box = "left"
+ass = watcher.chat_box([(100.0, "Nightbot", "follow!"), (100.5, "kaimafiabot", "!watchtime"),
+                        (101.0, "fan", "wake up nigga lol")], 100.0, 30, box_o)
+assert "Nightbot" not in ass and "kaimafiabot" not in ass and "wake up *** lol" in ass
+
 # --- commands from the board on stdin: quit is still heard after stop ---
 quits = []
 real_stdin, real_quit = sys.stdin, watcher.quit_now
-sys.stdin, watcher.quit_now = io.StringIO("min=170\nfactor=1.8\nnonsense\nmin=abc\nstop\nquit\n"), lambda: quits.append(1)
+sys.stdin, watcher.quit_now = io.StringIO("min=170\nfactor=1.8\nnonsense\nmin=abc\nratio=4:5\nratio=wide\n"
+                                         "cam=0.7,0.05,0.25,0.3\ncam=2,2,2,2\nmode=over\nmode=sideways\ncorner=bl\ncorner=middle\ncamsize=0.4\ncamsize=9\nstop\nquit\n"), lambda: quits.append(1)
 watcher.STOP.clear()
 watcher.control()
 sys.stdin, watcher.quit_now = real_stdin, real_quit
-assert watcher.TUNE == {"min": 170, "factor": 1.8} and watcher.STOP.is_set() and quits == [1]
+assert watcher.TUNE == {"min": 170, "factor": 1.8, "ratio": 0.8, "cam_box": (0.7, 0.05, 0.25, 0.3), "cam": "over",
+                        "cam_corner": "bl", "cam_size": 0.4}, watcher.TUNE
+assert watcher.STOP.is_set() and quits == [1]
 watcher.STOP.clear()
 watcher.TUNE.clear()
 
@@ -571,6 +817,8 @@ watcher.TWITCH_IRC, watcher.RETRY = real_irc, real_retry
 assert total == 1050, total
 assert state["hello"] == b"NICK justinfan12345\r\nJOIN #test\r\n" and state["pong"] == b"PONG :tmi.twitch.tv\r\n"
 assert blind >= 1 and said.count("chat connected") == 2 and any("chat lost" in line for line in said)
+heard = list(watcher.CHAT_LOG["twitch.tv/test"])
+assert len(heard) == 1050 and heard[0][1:] == ("u", "hi 0") and heard[-1][1:] == ("u", "message number 999"), heard[:2]
 
 
 # --- Kick chat reader: nothing counts until the replay has caught up with the moment it joined ---
@@ -749,6 +997,7 @@ FakeChild.lines = [
     "[xqc] 20s | Msgs: 84 | Median: 91 | Threshold: 46 | recording\n",
     "[xqc] SPIKE: 84 msgs (median 91), cutting xqc_20261118_201228.mp4\n",
     "[xqc] saved clips\\xqc_20261118_201228.mp4 and xqc_20261118_201228.srt\n",
+    "[xqc] frame none\n",
     "[xqc] 30s | Msgs: 3 | chat not counted | recording\n",
 ]
 
@@ -780,7 +1029,8 @@ with tempfile.TemporaryDirectory() as folder:
     groups = call("/api/options")[1]["groups"]
     offered = {o["flag"] for g in groups for o in g["options"]}
     flags = {a.option_strings[0] for a in watcher.build_parser()._actions if a.option_strings}
-    assert offered == flags - {"-h", "--stdin-control", "--category", "--top"}, "the page offers every other option"
+    assert offered == flags - {"-h", "--stdin-control", "--category", "--top", "--cam-box", "--game-box", "--cam-share", "--profile",
+                               "--from-file", "--start", "--end", "--peak", "--name", "--source"}, "the page offers the rest"
     assert all(o["detail"] and o["label"] for g in groups for o in g["options"]), "every option explains itself"
 
     # add: several at once, a link names its site, plain names follow the Kick box
@@ -808,8 +1058,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert call("/api/shared", {"args": ["--min=40", "--ratio=1:1", "--kick"]})[0] == 200
     saved = json.loads(gui.SAVED.read_text(encoding="utf-8"))
     assert saved == {"shared": ["--min=40", "--ratio=1:1", "--kick"], "streams": [
-        {"channel": "xqc", "kick": False, "min": 170, "factor": 2.0},
-        {"channel": "dinah", "kick": False, "min": 15, "factor": 2.5}]}, saved
+        {"channel": "xqc", "kick": False, "min": 170, "factor": 2.0, **dict.fromkeys(gui.LOOK), "profile": ""},
+        {"channel": "dinah", "kick": False, "min": 15, "factor": 2.5, **dict.fromkeys(gui.LOOK), "profile": ""}]}, saved
     assert call("/api/options")[1]["shared"] == ["--min=40", "--ratio=1:1", "--kick"]
 
     # finding streams by category goes through live.py; its message reaches the page as it is
@@ -871,6 +1121,7 @@ with tempfile.TemporaryDirectory() as folder:
                                           "median": None, "video": True}
     assert row["streams"][0]["history"] == [[84, 46], [3, None]] and row["streams"][0]["last"] == "xqc_20261118_201228.mp4"
     assert not any("Msgs:" in line for line in row["lines"]) and any("SPIKE" in line for line in row["lines"])
+    assert not any("frame" in line for line in row["lines"]) and stream.frames == 1 and stream.frame is None
     assert call("/api/remove", {"id": "twitch-xqc"}) == (400, {"error": "Stop the stream before removing it"})
 
     # stopping: asked once; asking everything to stop again never forces; only a named, forced stop quits at once
@@ -893,13 +1144,69 @@ with tempfile.TemporaryDirectory() as folder:
 
     gone()
     assert not stream.stopping and stream.forced and stream.exit == 0, "a quit that was asked for is not an error"
+    # a cam area and a shape set by hand are kept, checked, and used from the next start
+    box = [0.7, 0.05, 0.25, 0.3]
+    assert call("/api/shape", {"id": "twitch-xqc", "cam": box, "ratio": "4:5"})[0] == 200
+    for bad in ({"cam": [0.9, 0, 0.3, 0.3]}, {"cam": "0.1,0.1,0.2,0.2"}, {"cam": [0.1, 0.1]}, {"ratio": "wide"},
+                {"cam": [0.1, 0.1, 0.2, "x"]}):
+        assert call("/api/shape", {"id": "twitch-xqc", "cam": box, "ratio": "4:5", **bad})[0] == 400, bad
+    assert call("/api/shape", {"id": "nobody", "cam": box})[0] == 400
+    peeked = []
+    board.peek = lambda s: peeked.append(s.id) or (b"jpeg peek", None)
+    status, (body, _) = call("/api/frame?id=twitch-xqc")
+    assert status == 200 and body == b"jpeg peek" and peeked == ["twitch-xqc"], "a stopped stream is peeked at"
+    board.peek = lambda s: (None, "Not live right now, so there is no picture. The settings can still be made.")
+    assert call("/api/frame?id=twitch-xqc")[0] == 409
+    del board.peek
     # the same exit code without that request is one, and the row says so
     subprocess.Popen = FakeChild
     try:
         assert call("/api/start", {"id": "twitch-xqc"})[0] == 200
     finally:
         subprocess.Popen = real_popen
-    FakeChild.made[-1].code = 1
+    second = FakeChild.made[-1]
+    assert "--cam-box=0.7,0.05,0.25,0.3" in second.command and "--ratio=4:5" in second.command
+    assert "--ratio=1:1" not in second.command, "the stream's own shape wins over the shared one"
+    assert call("/api/state")[1]["streams"][0]["cam"] == box
+    assert call("/api/shape", {"id": "twitch-xqc", "cam": None, "ratio": None})[0] == 200
+    assert second.told[-7:] == ["cam=auto\n", "game=auto\n", "share=auto\n", "ratio=1:1\n", "mode=top\n", "corner=tr\n",
+                                "camsize=0.34\n"], "back to automatic"
+    assert call("/api/shape", {"id": "twitch-xqc", "cam": box, "ratio": "4:5", "game": [0.2, 0, 0.5, 1],
+                               "share": 0.25})[0] == 200
+    assert second.told[-7:-3] == ["cam=0.7,0.05,0.25,0.3\n", "game=0.2,0,0.5,1\n", "share=0.25\n", "ratio=4:5\n"], \
+        "a running stream is told at once"
+    deadline = time.time() + 3
+    while stream.clips < 2 or stream.frames < 2:  # its own start-up lines are read first
+        assert time.time() < deadline
+        time.sleep(0.02)
+
+    # a still of the stream for the cam editor: asked of watcher.py, and only ever a picture from rec/
+    picture = gui.HERE / "rec" / "frame-selfcheck.jpg"
+    picture.parent.mkdir(exist_ok=True)
+    picture.write_bytes(b"\xff\xd8 picture")
+
+    def answer(path):
+        def reply():
+            deadline = time.time() + 3
+            while second.told.count("frame\n") <= len(answered) and time.time() < deadline:
+                time.sleep(0.01)
+            answered.append(path)
+            with board.lock:
+                stream.frame, stream.frames = path, stream.frames + 1
+        threading.Thread(target=reply, daemon=True).start()
+
+    answered = []
+    try:
+        answer("rec/frame-selfcheck.jpg")
+        status, (body, _) = call("/api/frame?id=twitch-xqc")
+        assert status == 200 and body == b"\xff\xd8 picture"
+        answer("gui.py")
+        assert call("/api/frame?id=twitch-xqc")[0] == 409, "nothing outside rec/ is served"
+        answer(None)
+        assert call("/api/frame?id=twitch-xqc") == (409, {"error": "Nothing recorded yet; try again once the row says recording"})
+    finally:
+        picture.unlink()
+    second.code = 1
     FakeChild.made[-1].gone.set()
     gone()
     assert not stream.forced and stream.exit == 1
@@ -908,6 +1215,8 @@ with tempfile.TemporaryDirectory() as folder:
     # the board comes back as it was left, and one damaged row costs only itself
     board = gui.Board()
     assert [s.id for s in board.streams.values()] == ["twitch-xqc", "twitch-dinah"] and board.streams["twitch-xqc"].min == 200
+    assert board.streams["twitch-xqc"].look["cam"] == [0.7, 0.05, 0.25, 0.3]
+    assert board.streams["twitch-xqc"].look["ratio"] == "4:5"
     saved = json.loads(gui.SAVED.read_text(encoding="utf-8"))
     saved["streams"].insert(1, {"channel": "broken"})
     gui.SAVED.write_text(json.dumps(saved), encoding="utf-8")
@@ -944,6 +1253,653 @@ for argv, message in ((["--category", "chess"], "nobody is live in Chess right n
         sys.argv, sys.stderr = real_argv, real_stderr
     assert message in said_last, said_last
 live.live = real_live
+
+# --- clips to review: nothing goes to YouTube until a person presses Upload ---
+with tempfile.TemporaryDirectory() as folder:
+    gui.SAVED, gui.CLIPS = Path(folder) / "streams.json", Path(folder) / "clips"
+    gui.CLIPS.mkdir()
+    (gui.CLIPS / "xqc_20261120_120000.mp4").write_bytes(b"video one")
+    (gui.CLIPS / "xqc_20261120_120000.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nwhat a play\n", encoding="utf-8")
+    (gui.CLIPS / "dinah-kick_20261120_130000.mp4").write_bytes(b"video two")
+    httpd, token = gui.make_server()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    board = httpd.board
+
+    def ask(path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}{path}", data=data, headers={"X-Token": token})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as r:
+                return r.status, json.loads(r.read()) if "json" in r.headers["Content-Type"] else r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    listed = ask("/api/clips")[1]
+    clips = {c["name"]: c for c in listed["clips"]}
+    assert listed["privacy"] == "private" and set(clips) == {"xqc_20261120_120000.mp4", "dinah-kick_20261120_130000.mp4"}
+    assert clips["xqc_20261120_120000.mp4"]["title"] == "what a play | xqc" and clips["xqc_20261120_120000.mp4"]["state"] == "waiting"
+    assert clips["dinah-kick_20261120_130000.mp4"]["source"] == "kick.com/dinah"
+    assert ask("/api/clip?name=xqc_20261120_120000.mp4") == (200, b"video one")
+    for bad in ("../streams.json", "..%5Cgui.py", "nothere_20261120_120000.mp4"):
+        assert ask("/api/clip?name=" + bad)[0] == 404, bad
+
+    sent, real_publish, signed_before = [], upload.publish, upload.signed_in
+
+    upload.signed_in = lambda profile="": True
+
+    def fake_publish(clip, source, privacy, title, description, say=print, tags="", thumbnail=None, game="", profile="", channel=None):
+        sent.append((Path(clip).name, source, privacy, title, description, tags, thumbnail and Path(thumbnail).name))
+        say("thumbnail set")
+        return "abc123"
+
+    upload.publish = fake_publish
+    try:
+        for bad in ({"privacy": "everyone"}, {"title": ""}, {"title": "x" * 101}, {"name": "../gui.py"}):
+            body = {"name": "xqc_20261120_120000.mp4", "title": "t", "description": "", "privacy": "unlisted", **bad}
+            assert ask("/api/review/upload", body)[0] == 400, bad
+        assert sent == [], "nothing went out for a request that was refused"
+        # a thumbnail made from the clip goes out with it; the frame grab is stood in for
+        real_run = watcher.run
+        grabbed = []
+        watcher.run = lambda *c: grabbed.append([str(x) for x in c]) or Path(str(c[-1])).write_bytes(b"jpg") or ""
+        try:
+            assert ask("/api/review/thumbnail", {"name": "xqc_20261120_120000.mp4", "at": 21.5, "text": "no way he did that"})[0] == 200
+            assert ask("/api/review/thumbnail", {"name": "../gui.py", "at": 1, "text": "x"})[0] == 400
+        finally:
+            watcher.run = real_run
+        assert grabbed[0][grabbed[0].index("-ss") + 1] == "21.500" and "drawtext" in " ".join(grabbed[0])
+        assert ask("/api/thumb?name=xqc_20261120_120000.mp4") == (200, b"jpg")
+        again = []
+        real_set, real_resend = upload.set_thumbnail, gui.RESEND
+        upload.set_thumbnail = lambda video, picture, http=None, profile="": again.append((video, Path(picture).name)) or "thumbnail set"
+        gui.RESEND = (0.05, 0.1)
+        assert ask("/api/review/upload", {"name": "xqc_20261120_120000.mp4", "title": "{x} my title",
+                                          "description": "words", "privacy": "unlisted",
+                                          "tags": "#xqc #gta6"})[0] == 200
+        waited_until = time.time() + 5
+        while len(again) < 2:
+            assert time.time() < waited_until, "the thumbnail is sent again after upload"
+            time.sleep(0.02)
+        assert again == [("abc123", "xqc_20261120_120000.jpg")] * 2, again
+        upload.set_thumbnail, gui.RESEND = real_set, real_resend
+        deadline = time.time() + 3
+        while board.reviewed.get("xqc_20261120_120000.mp4", {}).get("state") != "uploaded":
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert sent == [("xqc_20261120_120000.mp4", "twitch.tv/xqc", "unlisted", "{{x}} my title", "words", "#xqc #gta6",
+                         "xqc_20261120_120000.jpg")], sent
+        kept = gui.CLIPS / "uploaded"
+        assert sorted(p.name for p in kept.iterdir()) == ["xqc_20261120_120000.jpg", "xqc_20261120_120000.mp4",
+                                                          "xqc_20261120_120000.srt"], "an uploaded clip is kept apart"
+        listed = {c["name"]: c for c in ask("/api/clips")[1]["clips"]}
+        assert listed["xqc_20261120_120000.mp4"]["state"] == "uploaded" and listed["xqc_20261120_120000.mp4"]["thumb"]
+        assert ask("/api/clip?name=xqc_20261120_120000.mp4") == (200, b"video one"), "it can still be watched"
+        assert listed["xqc_20261120_120000.mp4"]["thumbnail"] == "thumbnail set"
+        # a thumbnail YouTube refused can be sent again later, and its answer is kept on the clip
+        real_set = upload.set_thumbnail
+        try:
+            upload.set_thumbnail = lambda video, picture, http=None, profile="": "thumbnail not set: verify yours at youtube.com/verify"
+            assert ask("/api/review/send-thumbnail", {"name": "xqc_20261120_120000.mp4"}) == (
+                400, {"error": "thumbnail not set: verify yours at youtube.com/verify"})
+            upload.set_thumbnail = lambda video, picture, http=None, profile="": (video, Path(picture).name) == (
+                "abc123", "xqc_20261120_120000.jpg") and "thumbnail set"
+            assert ask("/api/review/send-thumbnail", {"name": "xqc_20261120_120000.mp4"})[0] == 200
+            assert board.reviewed["xqc_20261120_120000.mp4"]["thumbnail"] == "thumbnail set"
+            assert ask("/api/review/send-thumbnail", {"name": "dinah-kick_20261120_130000.mp4"})[0] == 400, "not uploaded"
+        finally:
+            upload.set_thumbnail = real_set
+        assert ask("/api/review/upload", {"name": "xqc_20261120_120000.mp4", "title": "t", "privacy": "private"})[0] == 400
+        assert gui.Board().reviewed["xqc_20261120_120000.mp4"] == {"state": "uploaded", "privacy": "unlisted", "id": "abc123",
+                                                                   "thumbnail": "thumbnail set"}
+
+        # a clip made before default thumbnails still goes out with one, made at upload from two thirds in
+        (gui.CLIPS / "old_20261120_150000.mp4").write_bytes(b"old")
+        real_run, grabs = watcher.run, []
+
+        def fake_grab(*c):
+            c = [str(x) for x in c]
+            if c[0] == "ffprobe":
+                return "30.0\n"
+            grabs.append(c)
+            Path(c[-1]).write_bytes(b"jpg")
+            return ""
+
+        watcher.run = fake_grab
+        try:
+            assert ask("/api/review/upload", {"name": "old_20261120_150000.mp4", "title": "t", "privacy": "private"})[0] == 200
+            deadline = time.time() + 3
+            while board.reviewed.get("old_20261120_150000.mp4", {}).get("state") != "uploaded":
+                assert time.time() < deadline
+                time.sleep(0.02)
+            assert sent[-1][0] == "old_20261120_150000.mp4" and sent[-1][-1] == "old_20261120_150000.jpg", sent[-1]
+            assert grabs[0][grabs[0].index("-ss") + 1] == "18.600", "two thirds into a 30 s clip"
+            # at start the clips on the list that lack a thumbnail get theirs
+            for name in ("late_20261120_160000.mp4", "later_20261120_170000.mp4"):
+                (gui.CLIPS / name).write_bytes(b"x")
+            (gui.CLIPS / "later_20261120_170000.jpg").write_bytes(b"mine")
+            board.backfill_thumbnails()
+            assert (gui.CLIPS / "late_20261120_160000.jpg").read_bytes() == b"jpg"
+            assert (gui.CLIPS / "later_20261120_170000.jpg").read_bytes() == b"mine", "an existing thumbnail is left alone"
+        finally:
+            watcher.run = real_run
+            for name in ("late_20261120_160000", "later_20261120_170000"):
+                for ext in (".mp4", ".jpg"):
+                    (gui.CLIPS / (name + ext)).unlink(missing_ok=True)
+
+        def refuse(*args, **kw):
+            raise RuntimeError("YouTube refused the upload: 403 quotaExceeded")
+
+        upload.publish = refuse
+        assert ask("/api/review/upload", {"name": "dinah-kick_20261120_130000.mp4", "title": "t", "privacy": "private"})[0] == 200
+        deadline = time.time() + 3
+        while board.reviewed.get("dinah-kick_20261120_130000.mp4", {}).get("state") != "failed":
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert "quotaExceeded" in ask("/api/clips")[1]["clips"][0]["error"] + ask("/api/clips")[1]["clips"][1].get("error", "")
+    finally:
+        upload.publish, upload.signed_in = real_publish, signed_before
+    # the teaser of a clip in review is cut again from the moment picked, or taken out
+    (gui.CLIPS / "dinah-kick_20261120_130000.json").write_text(json.dumps(
+        {"teaser": 2.5, "teaser_from": 19.5, "spike": 20.0, "main": 30.0, "intro": 1.2}), encoding="utf-8")
+    remade, real_run = [], watcher.run
+
+    def fake_ffmpeg(*command):
+        remade.append([str(c) for c in command])
+        Path(str(command[-1])).write_bytes(b"remade")
+        return ""
+
+    watcher.run = fake_ffmpeg
+    try:
+        assert {c["name"]: c["parts"] for c in ask("/api/clips")[1]["clips"]}["dinah-kick_20261120_130000.mp4"]["spike"] == 20.0
+        for bad in ({"start": 29.5, "seconds": 2}, {"start": 5, "seconds": 0.5}, {"start": -1, "seconds": 2},
+                    {"start": "x", "seconds": 2}):
+            assert ask("/api/review/teaser", {"name": "dinah-kick_20261120_130000.mp4", **bad})[0] == 400, bad
+        assert ask("/api/review/teaser", {"name": "xqc_20261120_120000.mp4", "start": 1, "seconds": 2})[0] == 400, \
+            "an uploaded clip is not remade"
+        assert ask("/api/review/teaser", {"name": "dinah-kick_20261120_130000.mp4", "start": 10, "seconds": 3})[0] == 200
+        deadline = time.time() + 3
+        while board.reviewed.get("dinah-kick_20261120_130000.mp4", {}).get("state") == "editing":
+            assert time.time() < deadline
+            time.sleep(0.02)
+        remake = [c for c in remade if "-filter_complex" in c][-1]
+        graph = remake[remake.index("-filter_complex") + 1]
+        assert "trim=start=13.700:duration=3.000" in graph and "trim=start=2.500," in graph, graph
+        assert (gui.CLIPS / "dinah-kick_20261120_130000.mp4").read_bytes() == b"remade"
+        assert json.loads((gui.CLIPS / "dinah-kick_20261120_130000.json").read_text())["teaser"] == 3.0
+        assert ask("/api/review/teaser", {"name": "dinah-kick_20261120_130000.mp4", "start": 0, "seconds": 0})[0] == 200
+        deadline = time.time() + 3
+        while board.reviewed.get("dinah-kick_20261120_130000.mp4", {}).get("state") == "editing":
+            assert time.time() < deadline
+            time.sleep(0.02)
+        remake = [c for c in remade if "-filter_complex" in c][-1]
+        graph = remake[remake.index("-filter_complex") + 1]
+        assert "concat" not in graph and "trim=start=3.000," in graph, "the 3 s teaser is taken out again"
+        # the default thumbnail followed: the frame at the spike now that there is no teaser, words from the speech
+        grab = [c for c in remade if "-frames:v" in c][-1]
+        assert grab[grab.index("-ss") + 1] == "21.200", grab
+        # a thumbnail made by hand is kept when the teaser changes
+        assert ask("/api/review/thumbnail", {"name": "dinah-kick_20261120_130000.mp4", "at": 5, "text": "mine"})[0] == 200
+        before = len(remade)
+        board.first_thumbnail("dinah-kick_20261120_130000.mp4")
+        assert len(remade) == before, "the hand-made thumbnail stays"
+    finally:
+        watcher.run = real_run
+    assert ask("/api/review/delete", {"name": "dinah-kick_20261120_130000.mp4"})[0] == 200
+    assert not any(gui.CLIPS.glob("dinah-kick_20261120_130000.*")), "the clip and its files are gone"
+    assert ask("/api/review/delete", {"name": "dinah-kick_20261120_130000.mp4"})[0] == 400
+    assert ask("/api/review/delete", {"name": "xqc_20261120_120000.mp4"})[0] == 400, "an uploaded clip is not deleted here"
+    assert ask("/api/review/delete", {"name": "../streams.json"})[0] == 400
+    # clearing out deletes what waits for review, never what was uploaded
+    (gui.CLIPS / "ohne_20261120_140000.mp4").write_bytes(b"x")
+    (gui.CLIPS / "ohne_20261120_140000.srt").write_text("x", encoding="utf-8")
+    assert ask("/api/review/clear", {})[0] == 200
+    assert not list(gui.CLIPS.glob("*.mp4")) and (gui.CLIPS / "uploaded" / "xqc_20261120_120000.mp4").exists()
+
+    # a promo, intro, outro or logo picked on the page is copied into brand/
+    real_here, gui.HERE = gui.HERE, Path(folder)
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/media?kind=intro&name=My%20Intro!.mp4",
+                                         data=b"promo bytes", headers={"X-Token": token})
+        with urllib.request.urlopen(request, timeout=5) as r:
+            assert json.loads(r.read()) == {"path": "brand/intro-My-Intro.mp4"}
+        assert (Path(folder) / "brand" / "intro-My-Intro.mp4").read_bytes() == b"promo bytes"
+        for query in ("kind=evil&name=x.mp4", "kind=intro&name=x.exe", "kind=logo&name=x.mp4", "kind=intro&name=..%2F..%2Fx.mp4"):
+            request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/media?{query}", data=b"x",
+                                             headers={"X-Token": token})
+            try:
+                urllib.request.urlopen(request, timeout=5)
+                assert query.endswith("x.mp4") and "..%2F" in query, query
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, query
+        assert not any(Path(folder).glob("x.mp4")) and [f.name for f in (Path(folder) / "brand").iterdir()] == [
+            "intro-My-Intro.mp4", "intro-x.mp4"], list((Path(folder) / "brand").iterdir())
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/media?kind=intro&name=x.mp4",
+                                         data=b"x", headers={"X-Token": "wrong"})
+        try:
+            urllib.request.urlopen(request, timeout=5)
+            raise AssertionError("another website cannot drop files here")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+    finally:
+        gui.HERE = real_here
+    # a stream's own cam mode, corner and width: checked, kept, told to a running stream, and winning over the settings
+    for bad in ({"mode": "sideways"}, {"corner": "middle"}, {"size": 0.9}, {"size": "wide"}, {"ratio": "30:1"}):
+        assert ask("/api/shape", {"id": "dinah-kick_20261120_130000", **bad})[0] == 400, bad
+    board.add("dina", 15, 2.5)
+    assert ask("/api/shape", {"id": "twitch-dina", "mode": "over", "corner": "bl", "size": 0.4, "ratio": "21:9"})[0] == 200
+    assert board.streams["twitch-dina"].look["mode"] == "over" and board.streams["twitch-dina"].look["ratio"] == "21:9"
+    board.shared = ["--cam=top", "--cam-corner=tr", "--ratio=1:1", "--privacy=public"]
+    real_popen, subprocess.Popen = subprocess.Popen, FakeChild
+    try:
+        board.start("twitch-dina", None)
+    finally:
+        subprocess.Popen = real_popen
+    command = FakeChild.made[-1].command
+    assert {"--cam=over", "--cam-corner=bl", "--cam-size=0.4", "--ratio=21:9", "--privacy=public"} <= set(command), command
+    assert "--cam=top" not in command and "--cam-corner=tr" not in command and "--ratio=1:1" not in command, command
+    assert ask("/api/shape", {"id": "twitch-dina", "mode": "off"})[0] == 200
+    assert FakeChild.made[-1].told[-3:] == ["mode=off\n", "corner=tr\n", "camsize=0.34\n"], FakeChild.made[-1].told
+    FakeChild.made[-1].gone.set()
+    # a stream started from the board never uploads on its own, even with the upload setting on
+    board.add("xqc", 15, 2.5)
+    board.shared = ["--upload", "--privacy=public"]
+    real_popen, subprocess.Popen = subprocess.Popen, FakeChild
+    try:
+        board.start("twitch-xqc", None)
+    finally:
+        subprocess.Popen = real_popen
+    assert "--upload" not in FakeChild.made[-1].command and "--privacy=public" in FakeChild.made[-1].command
+    FakeChild.made[-1].gone.set()
+    httpd.shutdown()
+
+# --- phone mode: the board on the local network, the page only through the secret link ---
+lan = gui.lan_addresses()
+if lan:
+    with tempfile.TemporaryDirectory() as folder:
+        gui.SAVED, gui.CLIPS = Path(folder) / "streams.json", Path(folder) / "clips"
+        key = "k" * 24
+        httpd, token = gui.make_server(0, key)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        there = f"http://{lan[0]}:{httpd.server_port}"
+
+        def status(url, headers=None):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=5) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, b""
+            except urllib.error.URLError:
+                return None, b""
+
+        code, page = status(there + "/?key=" + key)
+        if code is not None:  # a firewall may keep even this machine from its own network address
+            assert code == 200 and token.encode() in page, "the phone link opens the board"
+            assert status(there + "/")[0] == 403 and status(there + "/?key=wrong")[0] == 403, "no key, no board"
+            assert status(there + "/api/state", {"X-Token": token})[0] == 200, "the page it gave can drive it"
+            assert status(there + "/api/state", {"X-Token": "wrong"})[0] == 403
+        assert status(f"http://127.0.0.1:{httpd.server_port}/")[0] == 200, "this machine needs no key"
+        httpd.shutdown()
+    httpd, _ = gui.make_server(0)
+    assert httpd.server_address[0] == "127.0.0.1", "without phone mode nothing listens on the network"
+    httpd.server_close()
+
+# --- channels: profiles with their own look, files and YouTube sign-in ---
+with tempfile.TemporaryDirectory() as folder:
+    real_here, real_up_here, real_signed = gui.HERE, upload.HERE, upload.signed_in
+    gui.HERE = upload.HERE = Path(folder)
+    gui.SAVED, gui.CLIPS = Path(folder) / "streams.json", Path(folder) / "clips"
+    gui.CLIPS.mkdir()
+    upload.signed_in = real_signed
+    httpd, token = gui.make_server()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    board = httpd.board
+
+    def ask(path, body=None, raw=None):
+        data = raw if raw is not None else None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}{path}", data=data, headers={"X-Token": token})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                return r.status, json.loads(r.read()) if "json" in r.headers["Content-Type"] else r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    real_brand_make, real_sign_in, real_publish, real_popen = gui.brand.make, upload.sign_in, upload.publish, subprocess.Popen
+    try:
+        status, made = ask("/api/channel/save", {"name": "Podcast Peaks", "settings": {
+            "--tag": "@podpeaks", "--hashtags": "#podpeaks #{game}", "--privacy": "unlisted", "--zoom": "0.3"},
+            "colors": {"accent": "#2e86f5"}})
+        assert (status, made) == (200, {"id": "podcast-peaks"}), (status, made)
+        assert ask("/api/channel/save", {"name": "Podcast Peaks"})[1] == {"id": "podcast-peaks-2"}, "same name, another id"
+        listed = {c["id"]: c for c in ask("/api/channels")[1]["channels"]}
+        assert set(listed) == {"podcast-peaks", "podcast-peaks-2"}
+        mine = listed["podcast-peaks"]
+        assert mine["name"] == "Podcast Peaks" and mine["settings"]["--tag"] == "@podpeaks" and mine["signed_in"] is False
+        assert mine["colors"]["accent"] == "#2E86F5" and mine["colors"]["ink"] == "#141415", "other colours stay as they were"
+        # what a channel may not hold, and what is not usable
+        outside = {"--intro": sys.executable}
+        for bad, why in (({"--upload": "1"}, "cannot be set"), ({"--min": "5"}, "cannot be set"), ({"--zoom": "lots"}, "zoom"),
+                         ({"--intro": "profiles/nothing.mp4"}, "not in the clip-watcher folder"), (outside, "not in the clip-watcher folder"),
+                         ({"--tag": "a\nb"}, "not usable")):
+            status, error = ask("/api/channel/save", {"id": "podcast-peaks", "name": "Podcast Peaks", "settings": bad})
+            assert status == 400 and why in error["error"], (bad, error)
+        assert ask("/api/channel/save", {"id": "podcast-peaks", "name": "Podcast Peaks", "colors": {"accent": "blue"}})[0] == 400
+        assert ask("/api/channel/save", {"id": "nothing", "name": "x"})[0] == 400 and ask("/api/channel/save", {"name": " "})[0] == 400
+        assert ask("/api/channel/save", {"id": "../x", "name": "x"})[0] == 400, "no path tricks in an id"
+
+        # the files of a channel: drawn for it, or picked on the page
+        def fake_make(name, handle, folder_, colors=None, tagline=""):
+            for file in gui.PROFILE_FILES:
+                (Path(folder_) / file).parent.mkdir(parents=True, exist_ok=True)
+                (Path(folder_) / file).write_bytes(b"png" if file.endswith("png") else b"mp4")
+            fake_make.args = (name, handle, colors, tagline)
+
+        gui.brand.make = fake_make
+        assert ask("/api/channel/brand", {"id": "podcast-peaks", "tagline": "sharp moments"})[0] == 200
+        assert fake_make.args[:2] == ("Podcast Peaks", "@podpeaks") and fake_make.args[3] == "sharp moments"
+        assert fake_make.args[2]["accent"] == "#2E86F5"
+        assert ask("/api/channels")[1]["channels"][0]["settings"]["--intro"] == "profiles/podcast-peaks/brand/intro.mp4"
+        assert ask("/api/channel-file?id=podcast-peaks&name=avatar.png") == (200, b"png")
+        for url in ("/api/channel-file?id=podcast-peaks&name=profile.json", "/api/channel-file?id=..&name=avatar.png",
+                    "/api/channel-file?id=podcast-peaks&name=../../streams.json"):
+            assert ask(url)[0] == 404, url
+        assert ask("/api/media?kind=intro&name=Mine.mp4&profile=podcast-peaks", raw=b"v") == (
+            200, {"path": "profiles/podcast-peaks/brand/intro-Mine.mp4"})
+        assert ask("/api/media?kind=intro&name=Mine.mp4&profile=nothing", raw=b"v")[0] == 400
+        secret = json.dumps({"installed": {"client_id": "x"}}).encode()
+        assert ask("/api/media?kind=client&name=client_secret.json&profile=podcast-peaks", raw=secret)[0] == 200
+        assert ask("/api/channels")[1]["channels"][0]["own_client"] is True
+        for bad_secret in (b"not json", json.dumps({"web": {}}).encode()):
+            assert ask("/api/media?kind=client&name=c.json&profile=podcast-peaks", raw=bad_secret)[0] == 400
+        assert ask("/api/media?kind=client&name=c.json", raw=secret)[0] == 400, "a client file belongs to a channel"
+
+        # signing in to YouTube for a channel: in the background, with the reason when it fails
+        outcome = []
+        upload.sign_in = lambda profile="", wait=300: outcome.append(profile)
+        assert ask("/api/channel/signin", {"id": "podcast-peaks"})[0] == 200
+        deadline = time.time() + 3
+        while not outcome or board.signing:
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert outcome == ["podcast-peaks"]
+
+        def refused(profile="", wait=300):
+            raise SystemExit("client_secret.json not found; see README")
+
+        upload.sign_in = refused
+        assert ask("/api/channel/signin", {"id": "podcast-peaks-2"})[0] == 200
+        deadline = time.time() + 3
+        while "podcast-peaks-2" not in board.sign_problems:
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert "client_secret.json" in {c["id"]: c for c in ask("/api/channels")[1]["channels"]}["podcast-peaks-2"]["problem"]
+        assert ask("/api/channel/signin", {"id": "nothing"})[0] == 400
+
+        # a stream picks a channel; its settings win over the shared ones, the rest of the shared ones stay
+        board.add("podhost", 15, 2.5)
+        board.shared = ["--tag=@shared", "--privacy=public", "--ratio=1:1"]
+        assert ask("/api/stream-channel", {"id": "twitch-podhost", "profile": "nothing"})[0] == 400
+        assert ask("/api/stream-channel", {"id": "nothing", "profile": ""})[0] == 400
+        assert ask("/api/stream-channel", {"id": "twitch-podhost", "profile": "podcast-peaks"})[0] == 200
+        assert ask("/api/state")[1]["streams"][0]["profile"] == "podcast-peaks" if ask("/api/state")[1]["streams"] else True
+        subprocess.Popen = FakeChild
+        try:
+            assert board.start("twitch-podhost", None) is None
+        finally:
+            subprocess.Popen = real_popen
+        command = FakeChild.made[-1].command
+        assert "--profile=podcast-peaks" in command and "--ratio=1:1" in command, command
+        assert "--tag=@shared" not in command and "--privacy=public" not in command, "the channel's own settings win"
+        FakeChild.made[-1].gone.set()
+        deadline = time.time() + 3
+        while board.streams["twitch-podhost"].proc:
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert ask("/api/channel/delete", {"id": "podcast-peaks"})[0] == 400, "a stream still uses it"
+        board.streams["twitch-podhost"].profile = "ghost"
+        assert "is gone" in board.start("twitch-podhost", None), "a stream whose channel vanished says so"
+        assert ask("/api/stream-channel", {"id": "twitch-podhost", "profile": ""})[0] == 200
+        assert ask("/api/channel/delete", {"id": "podcast-peaks-2"})[0] == 200 and not (Path(folder) / "profiles" / "podcast-peaks-2").exists()
+        assert ask("/api/channel/delete", {"id": "podcast-peaks-2"})[0] == 400
+
+        # a clip carries its channel: suggestions from the channel, the upload with its sign-in, the thumbnail in its colours
+        (gui.CLIPS / "podhost_20261122_100000.mp4").write_bytes(b"v")
+        (gui.CLIPS / "podhost_20261122_100000.json").write_text(json.dumps(
+            {"profile": "podcast-peaks", "game": "Grand Theft Auto VI", "teaser": 0, "intro": 0, "spike": 5, "main": 30}), encoding="utf-8")
+        (gui.CLIPS / "plain_20261122_100000.mp4").write_bytes(b"v")
+        listed = {c["name"]: c for c in ask("/api/clips")[1]["clips"]}
+        assert listed["podhost_20261122_100000.mp4"]["tags"] == "#podpeaks #GTA6 #Shorts"
+        assert listed["podhost_20261122_100000.mp4"]["privacy"] == "unlisted" and listed["podhost_20261122_100000.mp4"]["profile"] == "podcast-peaks"
+        assert listed["plain_20261122_100000.mp4"]["profile"] == "" and listed["plain_20261122_100000.mp4"]["privacy"] == "public"
+        sent = []
+        upload.publish = lambda *a, **kw: sent.append((kw.get("profile"), kw.get("tags"))) or "vid1"
+        assert ask("/api/review/upload", {"name": "podhost_20261122_100000.mp4", "title": "t", "privacy": "unlisted"})[0] == 400, \
+            "not signed in for that channel"
+        (Path(folder) / "profiles" / "podcast-peaks" / "token.json").write_text("{}", encoding="utf-8")
+        assert ask("/api/review/upload", {"name": "podhost_20261122_100000.mp4", "title": "t", "privacy": "unlisted"})[0] == 200
+        deadline = time.time() + 3
+        while not sent:
+            assert time.time() < deadline
+            time.sleep(0.02)
+        assert sent[0] == ("podcast-peaks", "#podpeaks #{game}"), sent
+        assert gui.thumb_colors("podcast-peaks")["accent"] == "0x2E86F5" and gui.thumb_colors("")["accent"] == "0xE5484D"
+    finally:
+        gui.brand.make, upload.sign_in, upload.publish, subprocess.Popen = real_brand_make, real_sign_in, real_publish, real_popen
+        gui.HERE, upload.HERE, upload.signed_in = real_here, real_up_here, real_signed
+        httpd.shutdown()
+
+# --- podcasts: videos on the board, their moments, clips cut out of them, the model settings, clip now ---
+import podcast
+
+with tempfile.TemporaryDirectory() as folder:
+    real_here, real_up_here, real_signed, real_folder, real_llm = gui.HERE, upload.HERE, upload.signed_in, podcast.FOLDER, podcast.LLM_FILE
+    gui.HERE = upload.HERE = Path(folder)
+    gui.SAVED, gui.CLIPS = Path(folder) / "streams.json", Path(folder) / "clips"
+    gui.CLIPS.mkdir()
+    podcast.FOLDER, podcast.LLM_FILE = Path(folder) / "podcasts", Path(folder) / "llm.json"
+    httpd, token = gui.make_server()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    board = httpd.board
+
+    def ask(path, body=None, headers=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}{path}", data=data, headers={"X-Token": token, **(headers or {})})
+        try:
+            with urllib.request.urlopen(request, timeout=20) as r:
+                return r.status, json.loads(r.read()) if "json" in r.headers["Content-Type"] else r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def waited(what, until, seconds=60):
+        deadline = time.time() + seconds
+        while not until():
+            assert time.time() < deadline, what
+            time.sleep(0.05)
+
+    real_popen, real_check, real_transcribe = subprocess.Popen, podcast.check_llm, podcast.transcribe
+    podcast.transcribe = lambda *args, **kw: []  # no listening for speech in a test
+    try:
+        # the model settings: kept here, the key never sent back
+        assert ask("/api/llm")[1]["llm"] is None and "claude" in ask("/api/llm")[1]["presets"]
+        assert ask("/api/llm/save", {"preset": "nope", "base": "http://x", "model": "m"})[0] == 400
+        assert ask("/api/llm/save", {"preset": "claude", "base": "https://api.anthropic.com", "model": "m1", "key": "sk-keep-me"})[0] == 200
+        status, body = ask("/api/llm")
+        assert body["llm"] == {"preset": "claude", "base": "https://api.anthropic.com", "model": "m1", "has_key": True}
+        assert "sk-keep-me" not in json.dumps(body)
+        tried = []
+        podcast.check_llm = lambda cfg: tried.append(cfg) or "ready"
+        assert ask("/api/llm/test", {"preset": "claude", "base": "https://api.anthropic.com", "model": "m2", "key": ""})[1] == {"reply": "ready"}
+        assert tried[0]["key"] == "sk-keep-me" and tried[0]["model"] == "m2", "a test without a typed key uses the kept one"
+        assert ask("/api/llm/test", {"preset": "claude", "base": "", "model": "m"})[0] == 400
+        podcast.check_llm = real_check
+        assert ask("/api/llm/forget", {})[0] == 200 and ask("/api/llm")[1]["llm"] is None
+
+        # a video from this computer: moments found without any model, from a shout in the sound
+        talk = Path(folder) / "talk.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=10:d=150", "-f", "lavfi", "-i",
+                        "anoisesrc=d=150:a=0.02:r=16000", "-af", "volume='if(between(t,90,98),25,1)':eval=frame",
+                        "-c:v", "libx264", "-c:a", "aac", "-shortest", str(talk)], check=True)
+        for bad in ("", "nothing.mp4", "ftp://x/y", str(Path(folder))):
+            assert ask("/api/podcast/add", {"source": bad, "name": "x", "cam": "faces"})[0] == 400, bad
+        assert ask("/api/podcast/add", {"source": str(talk), "name": "x", "cam": "sideways"})[0] == 400
+        assert ask("/api/podcast/add", {"source": str(talk), "name": "x", "cam": "faces", "profile": "nothing"})[0] == 400
+        status, added = ask("/api/podcast/add", {"source": str(talk), "name": "Night Talk", "cam": "faces"})
+        assert status == 200 and added["id"].startswith("night-talk-"), added
+        pid = added["id"]
+        pods = lambda: {p["id"]: p for p in ask("/api/state")[1]["podcasts"]}
+        waited("moments", lambda: pods()[pid]["state"] != "working")
+        pod = pods()[pid]
+        assert pod["state"] == "ready" and abs(pod["duration"] - 150) < 1 and pod["name"] == "Night Talk", pod
+        assert len(pod["moments"]) == 1 and pod["moments"][0]["by"] == "loud" and pod["moments"][0]["start"] <= 95 <= pod["moments"][0]["end"], pod["moments"]
+        assert (podcast.FOLDER / pid / "moments.json").is_file() and (podcast.FOLDER / pid / "meta.json").is_file()
+        assert gui.Board().pods[pid].moments == pod["moments"], "a restart finds it again"
+
+        # marking by hand
+        mark = lambda **kw: ask("/api/podcast/moment", {"id": pid, "action": "save", **kw})
+        assert mark(start=10, end=40, title="My pick")[0] == 200
+        assert mark(start=10, end=14)[0] == 400 and mark(start=10, end=200)[0] == 400 and mark(start=50, end=40)[0] == 400
+        assert mark(start=100, end=160)[0] == 400, "past the end of the video"
+        assert mark(start="x", end=40)[0] == 400
+        mine = [m for m in pods()[pid]["moments"] if m["by"] == "you"]
+        assert len(mine) == 1 and mine[0]["peak"] == 25 and mine[0]["title"] == "My pick" and mine[0]["id"] == 2
+        assert [m["start"] for m in pods()[pid]["moments"]] == sorted(m["start"] for m in pods()[pid]["moments"])
+        assert mark(moment=2, start=12, end=44, peak=30, title="Changed")[0] == 200
+        assert [m for m in pods()[pid]["moments"] if m["id"] == 2][0]["peak"] == 30
+        assert ask("/api/podcast/moment", {"id": pid, "action": "delete", "moment": 2})[0] == 200
+        assert [m["id"] for m in pods()[pid]["moments"]] == [1]
+
+        # cutting a moment into a clip: one watcher.py run, a clip in the review list when it ends
+        class Child:
+            def __init__(self, lines, code):
+                self.stdout, self.code = iter(lines), code
+
+            def wait(self):
+                return self.code
+
+        launched = []
+
+        def fake_popen(command, **kw):
+            launched.append(command)
+            if len(launched) == 1:
+                return Child([f"[podcast] saved {gui.CLIPS / 'Night-Talk_20261123_100000.mp4'}\n", "RESULT x\n"], 0)
+            return Child(["[podcast] clip Night-Talk_x.mp4 failed: no room\n"], 1)
+
+        subprocess.Popen = fake_popen
+        made = []
+        board.first_thumbnail = lambda name, **kw: made.append(name)
+        assert ask("/api/podcast/clip", {"id": pid, "moment": 99})[0] == 400 and ask("/api/podcast/clip", {"id": "no", "moment": 1})[0] == 400
+        assert ask("/api/podcast/clip", {"id": pid, "moment": 1})[0] == 200
+        waited("clip made", lambda: list(pods()[pid]["making"].values())[0].get("state") != "making")
+        done = list(pods()[pid]["making"].values())[0]
+        assert done == {"state": "done", "clip": "Night-Talk_20261123_100000.mp4"}, done
+        command = launched[0]
+        assert command[:3] == [sys.executable, "-u", str(gui.HERE / "watcher.py")] and f"--from-file={talk}" in command
+        assert "--cam=faces" in command and "--name=Night Talk" in command and f"--start={pod['moments'][0]['start']}" in command
+        assert not any(a.startswith(("--min", "--factor", "--upload", "--stdin-control")) for a in command), command
+        waited("thumbnail", lambda: made == ["Night-Talk_20261123_100000.mp4"])
+        assert ask("/api/podcast/clip", {"id": pid, "moment": 1})[0] == 200
+        waited("clip failed", lambda: list(pods()[pid]["making"].values())[0].get("state") == "failed")
+        assert "no room" in list(pods()[pid]["making"].values())[0]["error"]
+        subprocess.Popen = real_popen
+
+        # a clip cut out of a podcast is credited to the podcast, not to a stream
+        clip = gui.CLIPS / "Night-Talk_20261123_100000.mp4"
+        clip.write_bytes(b"x")
+        clip.with_suffix(".json").write_text(json.dumps({"name": "Night Talk", "source": "youtube.com/watch?v=abc", "game": "",
+                                                          "profile": "", "teaser": 0, "teaser_from": 0, "spike": 3, "main": 30, "intro": 0}), encoding="utf-8")
+        listed = {c["name"]: c for c in ask("/api/clips")[1]["clips"]}["Night-Talk_20261123_100000.mp4"]
+        assert listed["channel"] == "Night Talk" and listed["source"] == "youtube.com/watch?v=abc", listed
+        assert listed["tags"] == "#NightTalk #youtube #clips #Shorts", listed["tags"]
+        sent = []
+        real_publish = upload.publish
+        upload.publish = lambda *a, **kw: sent.append((a[1], kw.get("channel"))) or "vid"
+        board.first_thumbnail = lambda name, **kw: None
+        upload.signed_in = lambda profile="": True
+        assert ask("/api/review/upload", {"name": clip.name, "title": "t", "privacy": "private"})[0] == 200
+        waited("upload", lambda: sent)
+        assert sent == [("youtube.com/watch?v=abc", "Night Talk")], sent
+        upload.publish, upload.signed_in = real_publish, real_signed
+
+        # the player: the video in parts, only for a page that holds the token
+        size = talk.stat().st_size
+        base = f"/api/podcast/video?id={pid}&t={token}"
+        status, whole = ask(base)
+        assert status == 200 and len(whole) == size
+        status, part = ask(base, headers={"Range": "bytes=0-9"})
+        assert status == 206 and part == whole[:10]
+        assert ask(base, headers={"Range": f"bytes={size - 5}-"})[1] == whole[-5:] and ask(base, headers={"Range": "bytes=-7"})[1] == whole[-7:]
+        assert ask(base, headers={"Range": f"bytes={size + 5}-"})[0] == 416
+        assert ask(f"/api/podcast/video?id={pid}&t=wrong")[0] == 403 and ask(f"/api/podcast/video?id={pid}")[0] == 403
+        assert ask(f"/api/podcast/video?id=nothing&t={token}")[0] == 404 and ask(f"/api/podcast/video?id=../x&t={token}")[0] == 404
+
+        # clip now: only for a stream that is running and has video
+        assert ask("/api/add", {"channels": "xqc", "min": 15, "factor": 2.5})[0] == 200
+        assert ask("/api/clip-now", {"id": "twitch-xqc"})[0] == 400, "not running"
+
+        class Pipe:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, text):
+                self.lines.append(text)
+
+            def flush(self):
+                pass
+
+        stream = board.streams["twitch-xqc"]
+        stream.proc = SimpleNamespace(stdin=Pipe())
+        assert ask("/api/clip-now", {"id": "twitch-xqc"})[0] == 400, "no video yet"
+        stream.stats = {"video": True}
+        assert ask("/api/clip-now", {"id": "twitch-xqc"})[0] == 200 and stream.proc.stdin.lines == ["clip\n"]
+        stream.proc = None
+
+        # removing one takes its folder, but not while it is busy
+        pods_before = len(board.pods)
+        board.pods[pid].state = "working"
+        assert ask("/api/podcast/remove", {"id": pid})[0] == 400
+        board.pods[pid].state = "ready"
+        assert ask("/api/podcast/remove", {"id": pid})[0] == 200 and not (podcast.FOLDER / pid).exists() and len(board.pods) == pods_before - 1
+        assert ask("/api/podcast/remove", {"id": pid})[0] == 400
+        assert ask("/api/podcast/again", {"id": pid})[0] == 400
+    finally:
+        subprocess.Popen, podcast.check_llm, podcast.transcribe = real_popen, real_check, real_transcribe
+        gui.HERE, upload.HERE, upload.signed_in = real_here, real_up_here, real_signed
+        podcast.FOLDER, podcast.LLM_FILE = real_folder, real_llm
+        httpd.shutdown()
+
+# --- descriptions carry no http:// or https://: YouTube blocks links there until a channel is eligible ---
+class Answer:
+    ok, status_code, text, headers = True, 200, "", {"Location": "http://upload"}
+
+    def json(self):
+        return {"id": "vid9"}
+
+
+class Session:
+    sent = []
+
+    def post(self, url, json=None, **kw):
+        Session.sent.append(json)
+        return Answer()
+
+    def put(self, *a, **kw):
+        return Answer()
+
+
+with tempfile.TemporaryDirectory() as folder:
+    clip = Path(folder) / "ohnepixel_20261120_120000.mp4"
+    clip.write_bytes(b"x")
+    clip.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nsee https://example.com now\n", encoding="utf-8")
+    real_youtube, upload.youtube = upload.youtube, lambda profile="": Session()
+    try:
+        upload.publish(clip, "twitch.tv/ohnepixel", say=lambda t: None)
+        upload.publish(clip, "youtube.com/watch?v=abc", say=lambda t: None, channel="Night Talk", description="more at http://x.org {text}")
+    finally:
+        upload.youtube = real_youtube
+    first, second = (b["snippet"]["description"] for b in Session.sent)
+    assert "Clipped from twitch.tv/ohnepixel\n" in first and "http" not in first, first
+    assert "example.com now" in first, "the words stay, only the scheme goes"
+    assert "http" not in second and "Clipped from youtube.com/watch?v=abc" in second and "more at x.org" in second, second
+assert upload.unlinked("a https://b.c and http://d.e") == "a b.c and d.e"
 
 # the two lines of watcher.py that the board reads must stay in the form it expects
 stat = gui.STAT.match("[xqc] 1805s | Msgs: 130 | Median: 128.5 | Threshold: 325 | recording")

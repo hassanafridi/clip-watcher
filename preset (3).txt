@@ -1,0 +1,5 @@
+--rotate-mins=360
+--ratio=16:9
+--height=1080
+--face-share=0.2
+--face-zoom=3

@@ -1,0 +1,3 @@
+--rotate-mins=360
+--face-share=.2
+--face-zoom=3
